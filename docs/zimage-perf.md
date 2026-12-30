@@ -267,17 +267,7 @@ RUN_SLOW_ZIMAGE_TESTS=1 INFERENCE_TEST_URL=http://127.0.0.1:8100 \
   /nvme0n1-disk/code/.venv/bin/python -m pytest test_server.py -k 'prompt_lengths or teleport_replay' -v
 ```
 
-Bridge 5xx logs to CodexExec:
-
-```bash
-./monitoring/cutedsl_inference_autofix_monitor.sh
-```
-
-The monitor reads the structured error JSONL and passes a focused autofix prompt
-to `codex exec` on stdin. It is intentionally separate from the inference
-process so failures never spawn code agents inline with user traffic. It is
-rate-limited to one agent run every 3 hours by default; see
-`monitoring/README.md`.
+Production alerts are handled separately from inference requests.
 
 ## Next Targets
 

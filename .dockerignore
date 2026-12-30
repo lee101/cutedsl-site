@@ -21,3 +21,9 @@ inference/.aitune_cache/
 inference/.lora_cache/
 inference/lora_datasets/
 inference/trained_loras/
+
+# Never send host operations to the builder.
+monitoring
+.monitoring
+monitors
+monitor
