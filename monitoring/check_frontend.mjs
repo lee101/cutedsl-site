@@ -6,6 +6,7 @@ import { createRequire } from 'node:module';
 import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { scanTargets, shouldIgnoreBrowserMessage } from './scan_targets.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const repo = resolve(here, '..');
@@ -19,15 +20,6 @@ const targetsFile = targetArg >= 0 && args[targetArg + 1]
   : resolve(here, 'frontend_targets.json');
 const targets = JSON.parse(readFileSync(targetsFile, 'utf8'));
 
-const ignored = [
-  /ERR_ABORTED/i,
-  /ERR_BLOCKED_BY_CLIENT/i,
-  /ResizeObserver loop/i,
-  /favicon\.ico/i,
-  /google-analytics|googletagmanager|doubleclick/i,
-  /Unable to download payment manifest/i,
-];
-
 const firstParty = (url) => {
   try {
     const host = new URL(url).hostname;
@@ -36,20 +28,31 @@ const firstParty = (url) => {
     return false;
   }
 };
-const shouldIgnore = (text) => ignored.some((pattern) => pattern.test(text));
+const shouldIgnore = shouldIgnoreBrowserMessage;
 
 async function scan(browser, base, target) {
   const viewport = target.viewport || { width: 1365, height: 900 };
   const context = await browser.newContext({ viewport });
-  const page = await context.newPage();
   const errors = [];
 
-  const add = (kind, message, extra = {}) => {
-    if (!shouldIgnore(message)) errors.push({ kind, message, ...extra });
+  const add = (kind, message, extra = {}, locationUrl = '') => {
+    if (errors.length < 20 && !shouldIgnore(message, locationUrl)) {
+      errors.push({ kind, message: message.slice(0, 1000), ...extra });
+    }
   };
-  page.on('pageerror', (error) => add('pageerror', error.message, { stack: error.stack || '' }));
+  try {
+    return await scanPage(await context.newPage(), base, target, viewport);
+  } finally {
+    await context.close();
+  }
+}
+
+async function scanPage(page, base, target, viewport) {
+  page.on('pageerror', (error) => add('pageerror', error.message, { stack: error.stack?.slice(0, 2000) || '' }));
   page.on('console', (message) => {
-    if (message.type() === 'error') add('console.error', message.text());
+    if (message.type() === 'error') {
+      add('console.error', message.text(), {}, message.location()?.url || '');
+    }
   });
   page.on('requestfailed', (request) => {
     if (!firstParty(request.url())) return;
@@ -78,15 +81,13 @@ async function scan(browser, base, target) {
     await page.waitForLoadState('networkidle', { timeout: 12_000 }).catch(() => {});
     await page.waitForTimeout(target.settleMs || 1500);
     title = await page.title();
-    const body = await page.locator('body').innerText().catch(() => '');
+    const body = await page.locator('body').innerText({ timeout: 3000 }).catch(() => '');
     applicationError = /Application error:\s*a client-side exception/i.test(body);
     if (applicationError) add('application_error', 'Next.js client-side exception page rendered');
     if (!title.trim()) add('empty_title', 'Document title is empty after hydration');
   } catch (error) {
     navigationError = error instanceof Error ? error.message : String(error);
     add('navigation', navigationError);
-  } finally {
-    await context.close();
   }
 
   return {
@@ -104,11 +105,13 @@ async function scan(browser, base, target) {
 
 let browser;
 try {
-  browser = await chromium.launch({ headless: true });
-  const scans = [];
-  for (const site of targets.sites) {
-    for (const target of site.routes) scans.push(await scan(browser, site.base, target));
-  }
+  browser = await chromium.launch({
+    headless: true,
+    args: ['--disable-features=MediaRouter,DialMediaRouteProvider', '--disable-dev-shm-usage',
+      '--disable-gpu', '--disable-extensions', '--disable-background-networking', '--no-first-run'],
+  });
+  const scans = await scanTargets(browser, targets, scan);
+  if (!scans.length) throw new Error('No monitoring targets configured');
   const ok = scans.every((scan) => scan.ok);
   console.log(JSON.stringify({ checkedAt: new Date().toISOString(), ok, scans }, null, 2));
 } catch (error) {

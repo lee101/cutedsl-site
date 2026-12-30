@@ -2,13 +2,15 @@ import type {NextConfig} from 'next';
 
 const isExport = process.env.NEXT_OUTPUT === 'export';
 const staticBaseUrl = process.env.NEXT_PUBLIC_STATIC_BASE_URL?.replace(/\/$/, '');
+const serveChunksLocally = process.env.NEXT_ORIGIN_CHUNKS === '1';
+const buildWorkers = Number(process.env.NEXT_BUILD_CPUS);
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
   poweredByHeader: false,
   // Keep exception source and stack details when scripts come from our CDN.
   crossOrigin: 'anonymous',
-  ...(isExport && staticBaseUrl ? { assetPrefix: staticBaseUrl } : {}),
+  ...(isExport && staticBaseUrl && !serveChunksLocally ? { assetPrefix: staticBaseUrl } : {}),
   eslint: {
     ignoreDuringBuilds: true,
   },
@@ -32,6 +34,7 @@ const nextConfig: NextConfig = {
   compress: true,
   experimental: {
     optimizePackageImports: ['lucide-react', 'motion'],
+    cpus: Number.isInteger(buildWorkers) && buildWorkers > 0 ? Math.min(buildWorkers, 4) : 2,
   },
   ...(isExport ? {} : {
     async rewrites() {

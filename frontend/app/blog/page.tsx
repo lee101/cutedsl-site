@@ -32,6 +32,102 @@ interface BlogPost {
 
 const posts: BlogPost[] = [
   {
+    slug: 'cutekernels-cutedsl-layout-shape-inference-rtx-5090',
+    title: 'CuteKernels: Accelerating Neural Nets with CuTeDSL Layout & Shape Inference on RTX 5090',
+    date: '2026-12-19',
+    tags: ['cutedsl', 'cutlass', 'rtx-5090', 'kernels', 'benchmarks', 'open-source'],
+    excerpt: 'We open-sourced cutekernels — a CuTeDSL kernel library with automatic Thread-Value layout, vector-width, and torch.compile shape inference across Z-Image Turbo, Chronos-2, Qwen-Image, and Llama. Up to 20.1x faster than PyTorch eager and 5.0x faster than torch.compile on RTX 5090.',
+    content: `Despite our project being named **CuteDSL**, most of our production kernels until now were written in Triton or hand-rolled CUDA C, with only a single CuTeDSL (\`cutlass.cute\`) kernel for shared-memory RMSNorm.
+
+The reason is familiar to anyone who maintains multiple neural networks in production: **every model has different tensor geometry**. On \`cutedsl.cc\` and in our open-source \`cutedsl\` repository, we run:
+
+- **Z-Image Turbo** (DiT): \`head_dim=128\`, \`d_model=3840\`, SwiGLU FFN \`hidden=10240\`, 60× AdaLN gated residuals per step
+- **Chronos-2** (Time-Series Transformer): \`head_dim=64\`, \`d_model=768\`, MLP \`hidden=3072\`
+- **Qwen-Image / Qwen3 / Llama**: \`head_dim=128\`, \`d_model=3072 / 4096\`
+
+Hand-writing a separate CUDA kernel for each width and dtype does not scale. So we built and open-sourced **\`cutekernels\`** inside the \`cutedsl\` repo: a CuTeDSL kernel library where **automatic layout & shape inference** generates specialized Blackwell (SM120) and Ampere/Hopper (SM80+) kernels for any \`(..., D)\` tensor shape.
+
+## What CuTeDSL Layout & Shape Inference Does
+
+Instead of hardcoding block sizes and vector widths per model, \`cutekernels.layout_inference\` computes a \`RowTileConfig\` from \`(hidden_size, dtype_bits, ptr_alignment)\`:
+
+1. **Maximal safe vector width (\`infer_vector_width\`)**: Finds the largest power-of-two vector width (up to 128-bit \`LDG.128\` / \`STG.128\`) that divides both \`D\` and the tensor pointer alignment. Aligned BF16/FP16 layers (\`D=64, 128, 768, 3072, 3840, 4096, 10240\`) automatically get 8-element 128-bit vector copies; irregular shapes (\`D=100, 770, 127\`) degrade cleanly to 64-bit, 32-bit, or scalar without crashing.
+2. **Adaptive Thread-Value (TV) layout (\`infer_row_tile_config\`)**:
+   - **Sub-warp cooperative groups** (\`4 / 8 / 16 threads/row\`) for narrow QK-Norm heads (\`D=64\`, \`D=128\`): packs 8–16 rows per 128-thread CTA, uses **0 bytes of shared memory**, and **0 CTA barriers**.
+   - **Single-warp groups** (\`32 threads/row\`) for medium widths up to \`D=1024\` (e.g. Chronos-2 \`D=768\`): reduces entirely via warp shuffles with **0 bytes of shared memory**, **0 barriers**, and **0 column predication**.
+   - **Register-resident multi-warp groups** (\`64 / 128 / 256 threads/row\`) for wide DiT and LLM layers (\`D=3072, 3840, 4096, 10240\`): keeps the row in registers instead of staging through shared memory.
+3. **Compile-time zero-predication specialization**: When \`cols_per_tile == hidden_size\` (true for \`64, 128, 768, 3072, 4096, 10240\`), \`cutlass.const_expr(cfg.needs_col_predication)\` strips predicate registers and zero-fills completely at compile time.
+4. **Stride-0 broadcast layouts for DiT modulation**: For \`residual + gate * x\` where \`gate\` has shape \`(1, D)\`, CuTe represents \`gate\` as a 2D tensor with \`stride=(0, 1)\` — zero broadcast copies, zero runtime branches.
+5. **Symbolic shape inference for \`torch.compile(fullgraph=True)\`**: Every kernel is registered with \`torch.library.custom_op\` and \`@register_fake\`, so PyTorch Inductor and CUDA Graphs propagate arbitrary 2D/3D/4D shapes with zero graph breaks, and fall back to exact PyTorch on CPU.
+
+\`\`\`python
+from cutekernels import (
+    cute_rmsnorm,
+    cute_residual_rmsnorm,
+    cute_swiglu,
+    cute_gated_residual,
+    cute_softmax,
+    infer_row_tile_config,
+)
+
+# Automatic CuTe TV-layout inference for Chronos-2 (D=768, BF16):
+# vec_size=8 (128-bit), threads_per_row=32, smem_bytes=0, needs_col_predication=False
+cfg = infer_row_tile_config(768, dtype_bits=16)
+
+# Single-pass fused Residual + RMSNorm (fullgraph torch.compile & CUDA Graph safe)
+normed, res_out = cute_residual_rmsnorm(x, residual, weight)
+\`\`\`
+
+## Why Register-Resident CuTeDSL Is Faster
+
+Our older \`cutechronos\` CuTeDSL RMSNorm copied input rows from global memory into shared memory via \`cp.async\`, loaded them from shared memory into registers to compute \`sum_sq\`, hit a CTA \`barrier()\`, and then **reloaded the same row from shared memory a second time** to normalize.
+
+For rows that fit in the register file (\`<= 40\` elements per thread), staging through shared memory is pure overhead:
+
+- **Eliminates 2× shared-memory round-trips** (1 write + 2 reads of the entire row tile)
+- **Eliminates 1 CTA barrier** on multi-warp rows, and **all barriers + all shared memory** on single-warp (\`D=768\`) and sub-warp (\`D=64/128\`) rows
+- **Maximizes SM occupancy** on RTX 5090 (Blackwell SM120) because zero shared memory per CTA removes the smem occupancy limiter
+
+## RTX 5090 Benchmarks (SM120, BF16)
+
+All measurements were run on our **NVIDIA GeForce RTX 5090** (\`sm_120\`, PyTorch 2.8.0+cu128, \`nvidia-cutlass-dsl 4.7.1\`) using **5 alternating A/B rounds** inside CUDA Graphs (80 replayed iterations per round) to isolate pure GPU execution time. Raw JSON is checked into \`cutedsl/research/cutekernels-5090-2026-12-19.json\`.
+
+| Workload (Model) | Shape | PyTorch Eager | \`torch.compile\` | Legacy Smem CuTe | \`cutekernels\` | Eff. BW | vs Eager | vs Compile | Max Abs Err |
+|------------------|-------|---------------|-------------------|------------------|---------------|---------|----------|------------|-------------|
+| QK-RMSNorm (Z-Image / Qwen) | \`(122880, 128)\` | 233.72 µs | 58.32 µs | 12.09 µs | **11.62 µs** | 5,416 GB/s | **20.12×** | **5.02×** | 0.0156 |
+| Residual+RMSNorm (Chronos-2) | \`(8192, 768)\` | 117.15 µs | 19.55 µs | — | **10.55 µs** | 4,771 GB/s | **11.10×** | **1.85×** | 0.0156 |
+| Online Softmax (Chronos-2) | \`(8192, 768)\` | 29.67 µs | 9.54 µs | — | **5.50 µs** | 4,572 GB/s | **5.39×** | **1.73×** | 0.0078 |
+| RMSNorm (Chronos-2) | \`(8192, 768)\` | 63.37 µs | 9.00 µs | 6.11 µs | **6.13 µs** | 4,109 GB/s | **10.34×** | **1.47×** | 0.0156 |
+| RMSNorm (Z-Image Turbo) | \`(4096, 3840)\` | 230.57 µs | 12.73 µs | 13.81 µs | **12.53 µs** | 5,022 GB/s | **18.40×** | **1.02×** | 0.0078 |
+| SwiGLU FFN (Z-Image Turbo) | \`(4096, 10240)\` | 1050.81 µs | 159.85 µs | — | **159.81 µs** | 1,575 GB/s | **6.58×** | **1.00×** | **0.0000** |
+| Gated Residual (Z-Image DiT) | \`(4096, 3840)\` | 267.52 µs | 13.61 µs | — | **14.76 µs** | 6,396 GB/s | **18.13×** | 0.92× | **0.0000** |
+| Residual+RMSNorm (Z-Image) | \`(4096, 3840)\` | 447.62 µs | 45.68 µs | — | **65.16 µs** | 1,931 GB/s | **6.87×** | 0.70× | 0.0156 |
+| Residual+RMSNorm (Llama/Qwen) | \`(4096, 4096)\` | 506.31 µs | 59.12 µs | — | **73.59 µs** | 1,824 GB/s | **6.88×** | 0.80× | 0.0156 |
+
+### Why Some Effective Bandwidths Exceed 1,792 GB/s
+
+RTX 5090 has **1,792 GB/s** of GDDR7 HBM bandwidth — and a **96 MB L2 cache**. Workloads whose working set fits inside L2 (like Z-Image RMSNorm at 63 MB or Chronos-2 RMSNorm at 25 MB) run at **4,100–6,400 GB/s** on warm CUDA Graph replays. When the working set exceeds 96 MB — like Z-Image SwiGLU FFN at **252 MB** — we measure true HBM throughput: **1,575 GB/s (87.9% of theoretical GDDR7 peak)** with **0.0000 max abs error**.
+
+## Honest Engineering Caveats
+
+We publish where our kernels lose as well as where they win:
+
+1. **Python eager dispatch overhead**: Calling a \`torch.library.custom_op\` from uncaptured Python adds ~180–200 µs of host overhead (\`make_ptr\`, \`CUstream\`, and layout lookup). In eager Python without CUDA Graphs or \`torch.compile\`, a 12 µs GPU kernel still takes ~210 µs wall time. Use \`cutekernels\` inside **CUDA Graphs**, **\`torch.compile(fullgraph=True)\`**, or via **CuTeDSL AOT export** to a C shared library for native Go/C++ servers.
+2. **The 96 MB L2 cliff on dual-output Residual+RMSNorm**: At \`(8192, 768)\` (50 MB working set, fits in L2), our single-warp zero-smem \`cute_residual_rmsnorm\` beats \`torch.compile\` by **1.85×** (10.55 µs vs 19.55 µs). At \`(4096, 3840)\` (126 MB, overflows L2), our CuTeDSL kernel is **6.87× faster than PyTorch eager** (65.16 µs vs 447.62 µs, 1,931 GB/s), but Inductor's Triton codegen currently achieves 45.68 µs due to tighter L2 write-eviction scheduling across the two output stores.
+3. **Kernel speedups are not whole-model speedups**: End-to-end diffusion and LLM latency is still dominated by GEMMs and attention. Fusing norms, residuals, and activations removes the memory-bound "tax" between GEMMs — especially at small batch sizes and high head counts like Z-Image's 30-head QK-Norm (\`5.02×\` over \`torch.compile\`).
+
+## Reproduce & Contribute
+
+Everything is open-source under Apache-2.0 in \`cutedsl/cutekernels/\` with **102 unit, parity, and fullgraph compile tests**:
+
+\`\`\`bash
+pytest tests/test_cutekernels.py -v
+python scripts/bench_cutekernels.py --rounds 5 --output research/cutekernels-5090-2026-12-19.json
+\`\`\`
+
+Next up: exporting the full \`cutekernels\` suite via CuTeDSL AOT compilation into our native C/Go inference workers so \`cutedsl.cc\` gets these exact SM120 GPU timings with zero Python dispatch overhead.`,
+  },
+  {
     slug: 'zimage-teleportation-start-step-sweep',
     title: 'Z-Image Teleportation: Why Exact Replay Now Starts at Step 7',
     date: '2026-05-23',

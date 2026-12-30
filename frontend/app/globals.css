@@ -110,3 +110,8 @@ html {
 .hljs::-webkit-scrollbar-thumb:hover {
   background: rgb(100 116 139);
 }
+
+/* The homepage already includes a full creator. Leave other routes unchanged. */
+@media (max-width: 1023px) {
+  body:has(main #create) aside[aria-label="Create with CuteDSL"] { display: none !important; }
+}

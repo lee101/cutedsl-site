@@ -21,6 +21,13 @@ const CEF_SHARP_OBJECT_NOT_FOUND_RE =
 // control (extension, injected ad, embedded host) and carries nothing to act
 // on. Re-verify that policy before widening this filter.
 const OPAQUE_SCRIPT_ERROR = 'Script error.';
+// Browsers dispatch these notifications directly as ErrorEvents (often with the
+// document URL as filename, lineno/colno 0, and no error object) when a layout
+// change defers remaining ResizeObserver deliveries to the next frame. Chrome
+// < 118 reports "limit exceeded"; newer Chromium, Safari, and Firefox report
+// "completed with undelivered notifications.". Keep attributed errors.
+const RESIZE_OBSERVER_LOOP_RE =
+  /^ResizeObserver loop (?:limit exceeded|completed with undelivered notifications\.?)$/;
 
 function getSessionId() {
   const existing = browserSessionStorage.getItem(SESSION_KEY);
@@ -53,8 +60,17 @@ function shouldIgnoreBrowserNoise(message: string) {
 
 function isOpaqueScriptError(event: ErrorEvent) {
   return (
-    event.message.trim() === OPAQUE_SCRIPT_ERROR &&
+    (event.message || '').trim() === OPAQUE_SCRIPT_ERROR &&
     !event.filename &&
+    !event.lineno &&
+    !event.colno &&
+    !event.error
+  );
+}
+
+function isResizeObserverLoopError(event: ErrorEvent) {
+  return (
+    RESIZE_OBSERVER_LOOP_RE.test((event.message || '').trim()) &&
     !event.lineno &&
     !event.colno &&
     !event.error
@@ -140,15 +156,22 @@ function sendFrontendError(payload: Record<string, unknown>) {
 export function FrontendErrorReporter() {
   useEffect(() => {
     const onError = (event: ErrorEvent) => {
-      if (shouldIgnoreBrowserNoise(event.message) || isOpaqueScriptError(event)) return;
+      const message = event.message || '';
+      if (
+        shouldIgnoreBrowserNoise(message) ||
+        isOpaqueScriptError(event) ||
+        isResizeObserverLoopError(event)
+      ) {
+        return;
+      }
       sendFrontendError({
-        message: event.message,
+        message,
         name: event.error?.name || 'Error',
         stack: event.error?.stack || '',
         source: event.filename,
         lineno: event.lineno,
         colno: event.colno,
-        fingerprint: `${event.message}|${event.filename}|${event.lineno}|${event.colno}`,
+        fingerprint: `${message}|${event.filename}|${event.lineno}|${event.colno}`,
       });
     };
 

@@ -16,7 +16,10 @@ module.exports = defineConfig({
   use: {
     baseURL,
     trace: 'retain-on-failure',
-    ...(chromiumExecutable ? { launchOptions: { executablePath: chromiumExecutable } } : {}),
+    launchOptions: {
+      ...(chromiumExecutable ? { executablePath: chromiumExecutable } : {}),
+      args: ['--disable-features=MediaRouter,DialMediaRouteProvider'],
+    },
   },
   projects: [
     {

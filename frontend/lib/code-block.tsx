@@ -1,3 +1,4 @@
+import { memo } from 'react';
 import hljs from 'highlight.js/lib/core';
 import bash from 'highlight.js/lib/languages/bash';
 import c from 'highlight.js/lib/languages/c';
@@ -56,7 +57,7 @@ function highlightedCode(code: string, language?: string) {
   };
 }
 
-export function CodeBlock({
+export const CodeBlock = memo(function CodeBlock({
   code,
   language,
   className = '',
@@ -75,4 +76,4 @@ export function CodeBlock({
       />
     </pre>
   );
-}
+});

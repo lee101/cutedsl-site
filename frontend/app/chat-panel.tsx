@@ -44,7 +44,7 @@ export function ChatPanel({ apiKey, onNeedAccount }: { apiKey: string | null; on
     <section id="chat" className="mt-6 rounded-[26px] border border-slate-200 bg-white p-4 shadow-[0_22px_70px_rgba(15,23,42,.08)] sm:p-5">
       <div className="flex flex-wrap items-center gap-3">
         <h2 className="text-sm font-extrabold uppercase tracking-wider text-slate-500">Chat</h2>
-        <select value={model} onChange={(e) => setModel(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-800 outline-none focus:border-pink-400">
+        <select aria-label="Chat model" value={model} onChange={(e) => setModel(e.target.value)} className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-bold text-slate-800 outline-none focus:border-pink-400">
           {models.length === 0 && <option value={model}>Auto Cheap</option>}
           {models.map((m) => (
             <option key={m.id} value={m.id}>{m.label} · ${m.price_usd.toFixed(3)}</option>
@@ -52,7 +52,7 @@ export function ChatPanel({ apiKey, onNeedAccount }: { apiKey: string | null; on
         </select>
         {price !== undefined && <span className="text-xs font-bold text-slate-500">${price.toFixed(3)} / request</span>}
       </div>
-      <textarea value={prompt} onChange={(e) => setPrompt(e.target.value)} maxLength={8000} rows={3} placeholder="Ask anything…" className="mt-3 w-full rounded-xl border border-slate-200 p-3 text-sm text-slate-800 outline-none focus:border-pink-400" />
+      <textarea aria-label="Chat prompt" value={prompt} onChange={(e) => setPrompt(e.target.value)} maxLength={8000} rows={3} placeholder="Ask anything…" className="mt-3 w-full rounded-xl border border-slate-200 p-3 text-sm text-slate-800 outline-none focus:border-pink-400" />
       <button onClick={send} disabled={busy} className="mt-3 rounded-xl bg-pink-600 px-4 py-2.5 text-sm font-extrabold text-white disabled:opacity-60">{busy ? 'Thinking…' : 'Send'}</button>
       {status && <div className="mt-3 rounded-xl bg-slate-50 px-4 py-3 text-sm font-bold text-slate-600" role="status">{status}</div>}
       {reply && <div className="mt-3 whitespace-pre-wrap rounded-xl bg-slate-50 px-4 py-3 text-sm text-slate-800">{reply}</div>}

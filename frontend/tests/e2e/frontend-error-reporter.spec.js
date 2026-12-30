@@ -212,3 +212,74 @@ test('CDN script exceptions retain details when beacon throws', async ({ page })
   expect(reports[0].stack).toContain('CDN reporter regression');
   expect(reports[0].lineno).toBeGreaterThan(0);
 });
+
+test('frontend error reporter drops unattributed ResizeObserver loop notifications but keeps real errors', async ({ page }) => {
+  const reportedErrors = [];
+
+  await page.route('**/api/images/count', route => route.fulfill({ status: 200, json: { count: 0 } }));
+  await page.route('**/api/images?**', route => route.fulfill({ status: 200, json: { images: [], total: 0 } }));
+  await page.route('**/api/frontend-error', async route => {
+    reportedErrors.push(JSON.parse(route.request().postData() || '{}'));
+    await route.fulfill({ status: 202, json: {} });
+  });
+
+  await page.goto('/gallery', { waitUntil: 'networkidle' });
+  await expect(page.locator('h1').first()).toBeVisible();
+
+  await page.evaluate(() => {
+    const messages = [
+      'ResizeObserver loop limit exceeded',
+      'ResizeObserver loop completed with undelivered notifications.',
+      ' ResizeObserver loop completed with undelivered notifications ',
+    ];
+    for (const message of messages) {
+      window.dispatchEvent(new ErrorEvent('error', {
+        message,
+        filename: window.location.href,
+        lineno: 0,
+        colno: 0,
+        error: null,
+      }));
+    }
+    window.dispatchEvent(new ErrorEvent('error', {
+      message: 'ResizeObserver loop limit exceeded',
+      filename: '',
+      lineno: 0,
+      colno: 0,
+      error: null,
+    }));
+  });
+  await page.waitForTimeout(500);
+  expect(reportedErrors).toEqual([]);
+
+  await page.evaluate(() => {
+    // Attributed error or unhandled rejection with similar text must still be reported.
+    setTimeout(() => {
+      window.dispatchEvent(new ErrorEvent('error', {
+        message: 'ResizeObserver loop limit exceeded',
+        filename: 'https://appstatic.app.nz/cutedsl/static/chunk.js',
+        lineno: 14,
+        colno: 8,
+        error: new Error('ResizeObserver loop limit exceeded'),
+      }));
+    }, 0);
+  });
+  await expect.poll(() => reportedErrors.length).toBe(1);
+  expect(reportedErrors[0]).toEqual(expect.objectContaining({
+    message: 'ResizeObserver loop limit exceeded',
+    source: 'https://appstatic.app.nz/cutedsl/static/chunk.js',
+    lineno: 14,
+    colno: 8,
+  }));
+
+  await page.evaluate(() => {
+    setTimeout(() => {
+      Promise.reject(new Error('ResizeObserver loop limit exceeded'));
+    }, 0);
+  });
+  await expect.poll(() => reportedErrors.length).toBe(2);
+  expect(reportedErrors[1]).toEqual(expect.objectContaining({
+    message: 'ResizeObserver loop limit exceeded',
+    source: 'unhandledrejection',
+  }));
+});
