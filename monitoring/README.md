@@ -1,4 +1,4 @@
-# CuteDSL Production Monitor and Autofix
+# CuteDSL Production Monitor and Read-only Advisory
 
 The primary monitor is a single systemd-timer-driven pipeline covering the
 hydrated frontend, browser telemetry, the Go backend, inference readiness and
@@ -23,15 +23,15 @@ Artifacts are written under ignored `monitoring/logs/`; offsets, cooldowns,
 failure counters, handled fingerprints and the daily agent budget live under
 ignored `monitoring/state/`.
 
-## Repair behavior
+## Incident gating
 
 Only one `cutedsl_monitor.py` process can run at once. The systemd service is a
-oneshot, so a timer tick cannot overlap a long repair; an additional `flock`
+oneshot, so a timer tick cannot overlap a long check; an additional `flock`
 also covers manual runs.
 
 Noncritical signatures need two consecutive scans (gap <= 15 min) or three
 occurrences within an hour. Panics, inference tracebacks/CUDA faults and
-real-canary failures dispatch immediately. Health failures (including 5xx and
+real-canary failures are immediately eligible. Health failures (including 5xx and
 `starting`) are retried, use a stable per-endpoint fingerprint and need two
 consecutive scans; Go health is skipped for one scan when `cutedsl.service` is
 under 2 minutes old (never twice in a row, never in `--verify-only`). Journal
@@ -39,11 +39,11 @@ and inference-log noise is dropped: client disconnects, deadline/i/o timeouts,
 DNS, 429/502/503/504, upstream, rate limit, shutdown, database starting. A single global repair
 lock covers frontend, backend and inference incidents. Defaults:
 
-- Agent: `gpt-6.1-terra`, high reasoning
+- Advisor: `gemini-helium-high`, sandboxed plan mode
 - Global cooldown: 1 hour
 - Per-category cooldown: 3 hours
-- Daily repair-agent cap: 4
-- Agent timeout: 3 hours
+- Daily advisory cap: 4 (UTC); cooldowns can only be lengthened
+- Advisor print timeout: 180 seconds; parent deadline: 210 seconds
 - Monitor interval: 5 minutes
 - Real image canary: 6 hours; failed-canary retry: 15 minutes
 - Health checks: 3 attempts, 10s/20s backoff (`CUTEDSL_HEALTH_RETRY_SECONDS`)
@@ -52,190 +52,48 @@ The production host also installs `deploy/cutedsl-resolv.conf` as
 `/etc/resolv.conf`, providing multiple independent resolvers instead of relying
 on the intermittently failing DHCP-provided resolver alone.
 
-The repair prompt requires reproduction, a root-cause fix, a regression test,
-focused and broad validation, deployment, and public post-deploy browser/API
-verification. The parent monitor then independently repeats the relevant checks
-before marking the fingerprint handled.
+## Advisory boundary
 
-## Install and schedule
+The existing timer can request one diagnosis plan for debounced, monitor-observed
+incidents. Browser-submitted telemetry alone cannot dispatch. The advisory sees
+only allowlisted categories and sources, counts and criticality (up to 12
+indicators); it receives no URLs, page text, logs or raw evidence. The local
+host policy at `/nvme0n1-disk/code/monitoring/REPAIR_POLICY.md` may add
+restrictions but never extends the read-only role. Missing or oversized policy
+files leave the strict built-in rules in place.
 
-Provisioning creates or reuses a private `cutedsl-production-monitor` database
-identity, marks only image generation unlimited, and stores its API key in the
-gitignored `monitoring/.env` with mode `0600`.
+The monitor takes the host's nonblocking shared repair lock before reserving a
+slot. An unavailable launcher or busy lock never triggers an alternate worker.
+Reservation is persisted before the one synchronous `run_agent.py --oncall`
+invocation of `agy --sandbox --mode plan`. No automatic edits, extra runs,
+fallbacks, service changes, paid reproductions, or post-agent canary. A private
+advisory file records untrusted suggestions for human review only. A handled
+fingerprint means a plan was delivered, **not** that production is fixed.
+Plan output is not an instruction stream. Use ordinary health checks and
+the approved release pipeline independently.
 
-```bash
-./monitoring/install_systemd.sh --provision-canary
-```
+The scanner uses up to three browser contexts in parallel and preserves route
+order. The two homepage viewports start in different waves. Same-scan repeated
+fingerprints count once for consecutive checks, while preserving occurrence
+counts and critical flags. Lifecycle checks use one browser; Chromium media
+discovery is disabled. Any local test listeners must bind only to 127.0.0.1.
 
-The installer places `cutedsl-monitor.service` and `cutedsl-monitor.timer` in
-`/etc/systemd/system`, enables the timer and starts an initial check.
+## Manual inspection
 
-```bash
-./monitoring/install_systemd.sh --status
-systemctl list-timers cutedsl-monitor.timer
-```
-
-Manual checks:
-
-```bash
-# Full verification without launching an agent
-python3 monitoring/cutedsl_monitor.py --verify-only --json
-
-# Force a real generation, persistence, image and gallery-index check
-python3 monitoring/cutedsl_monitor.py --verify-only --force-synthetic --json
-
-# Exercise incident gating without launching Codex
-python3 monitoring/cutedsl_monitor.py --dry-run-agent --skip-synthetic --json
-```
-
-Optional overrides can be placed in `/etc/cutedsl-monitor.env` or
-`monitoring/.env`; see `.env.example`.
-
-## Legacy monitors
-
-The older supervisor/cron inference and frontend autofix entrypoints below are
-kept for reference, but should not be enabled alongside the unified systemd
-monitor because they use separate locks and cooldown state.
-
-# Legacy CuteDSL Autofix Monitors
-
-## Inference Errors
-
-The inference monitor tails the structured inference error log:
-
-`/nvme0n1-disk/tmp/cutedsl-inference-errors.jsonl`
-
-When new `5xx` events appear, it launches CodexExec with a detailed repair prompt. It is rate-limited to one agent run per 3 hours by default.
-
-The agent receives the CuteDSL kernels, native C gateway, text-generator
-compatibility service, and RA1 gateway as writable related directories. Its
-repair contract is to reproduce the failure, inspect the live managed-service
-logs, add a regression test, restart only the affected managed unit, and then
-retest localhost plus the public production route. It must preserve unrelated
-dirty work and must not start duplicate inference processes.
-
-For throughput incidents, inspect `/health` fields `gpu_queue`,
-`dynamic_batching`, and `prompt_embedding_cache` before changing kernels.
-`dynamic_batching.oom_batch_fallbacks` should remain zero. A high queue wait
-with low pipeline time usually means the low-priority gallery generator is in
-flight; public work should overtake it between images. The production service
-uses adaptive batches, exact latent replay, CPU-resident text encoding, sticky
-LoRAs, and an FP32 LoRA prewarm. Do not enable the Triton RoPE experiment on
-Blackwell until its invalid-address-space failure has a regression test.
-
-## Command
-
-The monitor uses:
+Run checks without an advisory or a real image request:
 
 ```bash
-codex exec -C /nvme0n1-disk/code/cutedsl-site \
-  --add-dir /nvme0n1-disk/code/cutedsl \
-  --add-dir /nvme0n1-disk/code/omniserve-native \
-  --add-dir /nvme0n1-disk/code/text-generator.io \
-  --add-dir /nvme0n1-disk/code/netwrck \
-  -m gpt-6.1-terra \
-  -c model_reasoning_effort=high \
-  -s danger-full-access \
-  --dangerously-bypass-approvals-and-sandbox \
-  -
+python3 monitoring/cutedsl_monitor.py --verify-only --skip-synthetic
+python3 monitoring/cutedsl_monitor.py --dry-run-agent --skip-synthetic
 ```
 
-If `/nvme0n1-disk/code/cutedsl` is not present, `--add-dir` is omitted.
+Inspection does not advance offsets, failure counters or budgets. Both modes
+skip generation by default. An explicit `--force-synthetic` is a separate live
+canary operation, not a test, and requires operator authorization. Treat
+reports as private. Keep monitor credentials encrypted via the host's managed
+secret mechanism; never supply them to a child process. Do not run provisioning
+or production checks in unit tests.
 
-## Run Manually
-
-```bash
-./monitoring/cutedsl_inference_autofix_monitor.sh
-```
-
-For a one-shot dry run against current unread errors:
-
-```bash
-/nvme0n1-disk/code/.venv/bin/python scripts/codexexec_autofix.py \
-  --once \
-  --dry-run \
-  --error-log /nvme0n1-disk/tmp/cutedsl-inference-errors.jsonl
-```
-
-## Supervisor
-
-Install or update the supervisor program with:
-
-```bash
-sudo cp monitoring/cutedsl-inference-autofix-supervisor.conf /etc/supervisor/conf.d/
-sudo supervisorctl reread
-sudo supervisorctl update
-sudo supervisorctl status cutedsl-inference-autofix
-```
-
-## Frontend Errors
-
-The frontend app reports browser `error` and `unhandledrejection` events to:
-
-`/api/frontend-error`
-
-The Go server appends those events to:
-
-`/nvme0n1-disk/tmp/cutedsl-frontend-errors.jsonl`
-
-That path is a symlink to `/nvme0n1-disk/tmp/cutedsl-logs/frontend-errors.jsonl`,
-owned by the `svc-cutedsl` service user: the service unit drops privileges, and
-`/nvme0n1-disk/tmp` itself is not writable by that account. `deploy.sh`
-re-creates the directory, file, and symlink. If the sink is ever unwritable the
-server journals the event (`frontend error log append failed (event journaled)`)
-instead of returning 500 to the browser reporter.
-
-The frontend monitor only reacts to new JSONL error events in that file; it does not spin up agents for normal logs or non-error reports.
-
-Run manually:
-
-```bash
-./monitoring/cutedsl_frontend_autofix_monitor.sh
-```
-
-Cron-compatible one-shot:
-
-```bash
-./monitoring/cutedsl_frontend_autofix_cron.sh
-```
-
-Example cron entry:
-
-```cron
-* * * * * /nvme0n1-disk/code/cutedsl-site/monitoring/cutedsl_frontend_autofix_cron.sh
-```
-
-Install or update the supervisor program with:
-
-```bash
-sudo cp monitoring/cutedsl-frontend-autofix-supervisor.conf /etc/supervisor/conf.d/
-sudo supervisorctl reread
-sudo supervisorctl update
-sudo supervisorctl status cutedsl-frontend-autofix
-```
-
-## Gallery Generator
-
-The gallery dataset generator can run continuously as a low-priority background job:
-
-```bash
-sudo cp monitoring/cutedsl-gallery-generator-supervisor.conf /etc/supervisor/conf.d/
-sudo supervisorctl reread
-sudo supervisorctl update
-sudo supervisorctl status cutedsl-gallery-generator
-```
-
-It calls the local Z-Image endpoint with `low_priority=true`, so public `/api/service`
-and `images.netwrck.com/create_and_upload_image` requests jump ahead of it between GPU jobs.
-Logs go to `/nvme0n1-disk/tmp/cutedsl-gallery-generator.log`.
-
-## Defaults
-
-- Check interval: `60s`
-- Cooldown: `10800s` / 3 hours
-- Inference monitor log: `monitoring/cutedsl_inference_autofix_monitor.log`
-- Frontend monitor log: `monitoring/cutedsl_frontend_autofix_monitor.log`
-- Offset state: `/nvme0n1-disk/tmp/cutedsl-codexexec-autofix.state`
-- Last-run state: `/nvme0n1-disk/tmp/cutedsl-codexexec-autofix-last-run`
-- Frontend offset state: `/nvme0n1-disk/tmp/cutedsl-frontend-codexexec-autofix.state`
-- Frontend last-run state: `/nvme0n1-disk/tmp/cutedsl-frontend-codexexec-autofix-last-run`
+The older cron and supervisor autofix scripts are retired no-ops; their
+supervisor examples have autostart and autorestart disabled. Do not enable
+additional workers. Unit or timer changes require separate operator review.

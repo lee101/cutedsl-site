@@ -40,6 +40,42 @@ def test_incidents_are_debounced_and_deduplicated(tmp_path, monkeypatch):
     assert monitor.incident_thresholds(state, [incident]) == []
 
 
+def test_duplicate_fingerprints_in_same_scan_do_not_bypass_debounce(tmp_path, monkeypatch):
+    monkeypatch.setenv("CUTEDSL_MONITOR_FAILURE_THRESHOLD", "2")
+    monkeypatch.setenv("CUTEDSL_MONITOR_MIN_OCCURRENCES", "3")
+    state = monitor.State(tmp_path / "state.json")
+    desktop = monitor.browser_incident_from_scan({
+        "path": "/",
+        "viewport": {"width": 1440, "height": 900},
+        "status": 0,
+        "title": "",
+        "navigationError": 'page.goto: Timeout 45000ms exceeded.\n  - navigating to "https://cutedsl.cc/?monitor_check=1797237304435", waiting until "domcontentloaded"\n',
+        "errors": [
+            {"kind": "navigation", "message": 'page.goto: Timeout 45000ms exceeded.\n  - navigating to "https://cutedsl.cc/?monitor_check=1797237304435", waiting until "domcontentloaded"\n'},
+        ],
+    })
+    mobile = monitor.browser_incident_from_scan({
+        "path": "/",
+        "viewport": {"width": 390, "height": 844},
+        "status": 0,
+        "title": "",
+        "navigationError": 'page.goto: Timeout 45000ms exceeded.\n  - navigating to "https://cutedsl.cc/?monitor_check=1797237304432", waiting until "domcontentloaded"\n',
+        "errors": [
+            {"kind": "navigation", "message": 'page.goto: Timeout 45000ms exceeded.\n  - navigating to "https://cutedsl.cc/?monitor_check=1797237304432", waiting until "domcontentloaded"\n'},
+        ],
+    })
+
+    assert desktop.fingerprint == mobile.fingerprint
+    assert monitor.incident_thresholds(state, [desktop, mobile]) == []
+    assert state.data["failures"][desktop.fingerprint]["count"] == 1
+    assert state.data["failures"][desktop.fingerprint]["hits"] == 2
+
+    eligible = monitor.incident_thresholds(state, [desktop])
+    assert len(eligible) == 1
+    assert eligible[0].fingerprint == desktop.fingerprint
+    assert state.data["failures"][desktop.fingerprint]["count"] == 2
+
+
 def test_critical_incident_is_immediately_eligible(tmp_path):
     state = monitor.State(tmp_path / "state.json")
     incident = monitor.Incident(
@@ -252,18 +288,6 @@ def test_canary_verifies_saved_image_by_primary_key(tmp_path, monkeypatch):
     assert "q=cutedslcanary" in seen_search_urls[0]
 
 
-def test_agent_prompt_requires_deploy_and_public_postcheck():
-    incident = monitor.Incident(
-        category="frontend", source="playwright", summary="application error",
-        details=["page chunk returned 404"], fingerprint="fp",
-    )
-    prompt = monitor.build_agent_prompt([incident])
-    assert "gpt" not in prompt.lower()
-    assert "./deploy.sh" in prompt
-    assert "PUBLIC production URLs" in prompt
-    assert "Do not commit" in prompt
-
-
 def test_harmless_journal_lines_are_dropped():
     for line in [
         "Backend proxy error: context canceled",
@@ -354,3 +378,136 @@ def test_frontend_log_scrubs_forged_multiline_telemetry(tmp_path, monkeypatch):
     assert all("\n" not in detail for detail in incident.details)
     assert "sudo -n cat" in rendered
     assert "diag 8ae73b03" in incident.summary
+
+
+def _incident(source="playwright"):
+    return monitor.Incident(
+        category="frontend", source=source, summary="do-not-forward summary",
+        details=["do-not-forward body"], fingerprint="do-not-forward-id",
+        metadata={"path": "do-not-forward route"}, critical=True,
+    )
+
+
+def test_agent_prompt_has_fixed_read_only_role_and_omits_evidence(tmp_path, monkeypatch):
+    policy = tmp_path / "policy"
+    monkeypatch.setattr(monitor, "POLICY", policy)
+    for content in (None, "Respect the shared policy.", "x" * 8200):
+        if content:
+            policy.write_text(content)
+        prompt = monitor.build_agent_prompt([_incident()] * 15 + [_incident("do-not-forward")])
+        assert "diagnosis-only" in prompt and "127.0.0.1" in prompt
+        assert "No edits" in prompt and "Do not call tools" in prompt
+        assert "do-not-forward" not in prompt and prompt.count("playwright") == 12
+        assert ("Respect the shared policy." in prompt) == (content == "Respect the shared policy.")
+        assert "xxxx" not in prompt
+
+
+def test_one_bounded_plan_no_inherited_secrets_or_live_edits(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(monitor, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(monitor, "POLICY", tmp_path / "absent")
+    monkeypatch.setenv("CUTEDSL_MONITOR_CODEX_BIN", "do-not-forward")
+    monkeypatch.setenv("CUTEDSL_SYNTHETIC_API_KEY", "do-not-forward")
+    def fake(cmd, **kwargs):
+        calls.append(cmd)
+        assert cmd[:4] == [monitor.sys.executable, str(monitor.RUN_AGENT), "--oncall", str(monitor.AGY)]
+        assert cmd[4:-1] == [
+            "--sandbox", "--mode", "plan", "--model", "gemini-helium-high",
+            "--disable-slash-commands", "--print-timeout", "180s", "--print",
+        ]
+        assert "do-not-forward" not in str(cmd) + str(kwargs["env"])
+        assert kwargs["timeout"] == 210 and kwargs["cwd"] != str(monitor.REPO_DIR)
+        return monitor.subprocess.CompletedProcess(cmd, 0, stdout="review needed")
+    monkeypatch.setattr(monitor.subprocess, "run", fake)
+    rc, path = monitor.run_agent([_incident()])
+    assert rc == 0 and len(calls) == 1
+    assert path.stat().st_mode & 0o777 == 0o600
+    assert path.read_text() == "review needed\n"
+
+
+def test_dispatch_skips_untrusted_busy_and_unavailable_without_spending(tmp_path, monkeypatch):
+    state = monitor.State(tmp_path / "state.json")
+    lock = tmp_path / "shared.lock"
+    monkeypatch.setattr(monitor, "SHARED_LOCK", lock)
+    monkeypatch.setattr(monitor, "RUN_AGENT", tmp_path / "absent")
+    def never(*_args, **_kwargs):
+        raise AssertionError("unexpected dispatch")
+    monkeypatch.setattr(monitor, "run_agent", never)
+    assert monitor.dispatch_advisory(state, [_incident("frontend_error_log")]) == 0
+    assert monitor.dispatch_advisory(state, [_incident()]) == 1
+    monkeypatch.setattr(monitor, "RUN_AGENT", monitor.Path(__file__))
+    monkeypatch.setattr(monitor, "AGY", monitor.Path(monitor.sys.executable))
+    with lock.open("w") as held:
+        monitor.fcntl.flock(held, monitor.fcntl.LOCK_EX)
+        assert monitor.dispatch_advisory(state, [_incident()]) == 0
+    assert "agent_budget" not in state.data
+
+
+def test_failed_one_shot_does_not_retry_or_mark_resolved(tmp_path, monkeypatch):
+    state = monitor.State(tmp_path / "state.json")
+    calls = []
+    monkeypatch.setattr(monitor, "SHARED_LOCK", tmp_path / "shared.lock")
+    monkeypatch.setattr(monitor, "RUN_AGENT", monitor.Path(__file__))
+    monkeypatch.setattr(monitor, "AGY", monitor.Path(monitor.sys.executable))
+    monkeypatch.setattr(monitor, "POLICY", tmp_path / "absent")
+    def timeout(cmd, **kwargs):
+        calls.append(cmd)
+        assert monitor.State(state.path).data["agent_budget"]["count"] == 1
+        raise monitor.subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+    monkeypatch.setattr(monitor.subprocess, "run", timeout)
+    assert monitor.dispatch_advisory(state, [_incident()]) == 1
+    assert monitor.dispatch_advisory(state, [_incident()]) == 0
+    assert len(calls) == 1 and not state.data.get("handled")
+
+
+def test_verify_and_dry_run_never_dispatch_or_consume_scan_state(tmp_path, monkeypatch):
+    calls = []
+    state = monitor.State(tmp_path / "state.json")
+    monkeypatch.setattr(monitor, "State", lambda: state)
+    monkeypatch.setattr(monitor, "LOCK_DIR", tmp_path)
+    monkeypatch.setattr(monitor, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(monitor, "run_checks", lambda *a, **k: calls.append(k) or [_incident()])
+    monkeypatch.setattr(monitor, "dispatch_advisory", lambda *_: 73)
+    for option, rc in [("--verify-only", 1), ("--dry-run-agent", 0), ("--skip-synthetic", 73)]:
+        monkeypatch.setattr(monitor.sys, "argv", ["monitor", option])
+        assert monitor.main() == rc
+        assert state.path.exists() == (option == "--skip-synthetic")
+    assert len(calls) == 3 and all(call["skip_synthetic"] for call in calls)
+
+
+def test_corrupt_cooldown_state_is_not_a_new_budget(tmp_path):
+    source = tmp_path / "state.json"
+    source.write_text("{")
+    assert monitor.reserve_agent_run(monitor.State(source), "frontend")[0] is False
+    assert source.read_text() == "{"
+
+
+def test_advisory_never_repeats_checks_or_exposes_browser_telemetry(tmp_path, monkeypatch):
+    state = monitor.State(tmp_path / "state.json")
+    checks, calls = [], []
+    monkeypatch.setattr(monitor, "State", lambda: state)
+    monkeypatch.setattr(monitor, "LOCK_DIR", tmp_path)
+    monkeypatch.setattr(monitor, "LOG_DIR", tmp_path)
+    monkeypatch.setattr(monitor, "SHARED_LOCK", tmp_path / "shared.lock")
+    monkeypatch.setattr(monitor, "RUN_AGENT", monitor.Path(__file__))
+    monkeypatch.setattr(monitor, "AGY", monitor.Path(monitor.sys.executable))
+    monkeypatch.setattr(monitor.sys, "argv", ["monitor", "--skip-synthetic"])
+    main = _incident("health:inference")
+    main.category = "inference"
+    forged = _incident("frontend_error_log")
+    forged.fingerprint = "untrusted"
+
+    def check(*args, **kwargs):
+        checks.append(kwargs)
+        return [forged, main]
+
+    def advise(items):
+        calls.extend(items)
+        return 0, tmp_path / "report"
+
+    monkeypatch.setattr(monitor, "run_checks", check)
+    monkeypatch.setattr(monitor, "run_agent", advise)
+    assert monitor.main() == 0
+    assert calls == [main] and len(checks) == 1 and checks[0]["skip_synthetic"]
+    assert state.data["agent_budget"]["count"] == 1
+    assert set(state.data["handled"]) == {main.fingerprint}
