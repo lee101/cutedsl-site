@@ -93,7 +93,6 @@ export function MediaGradeEditor({ kind, src, title = 'Untitled media', onClose 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<StudioRenderer | null>(null);
   const sourceRef = useRef<HTMLImageElement | HTMLVideoElement | null>(null);
-  const frameRequestRef = useRef<number>(0);
   const adjustmentsRef = useRef<StudioAdjustments>({ ...DEFAULT_ADJUSTMENTS });
   const compareRef = useRef(false);
   const [adjustments, setAdjustments] = useState<StudioAdjustments>({ ...DEFAULT_ADJUSTMENTS });
@@ -111,34 +110,70 @@ export function MediaGradeEditor({ kind, src, title = 'Untitled media', onClose 
   adjustmentsRef.current = adjustments;
   compareRef.current = comparing;
 
-  const draw = useCallback((source = sourceRef.current, seed = 0) => {
-    if (!source || !rendererRef.current) return;
-    rendererRef.current.draw(source, compareRef.current ? DEFAULT_ADJUSTMENTS : adjustmentsRef.current, seed);
+  const failPreview = useCallback((message: string) => {
+    const source = sourceRef.current;
+    sourceRef.current = null;
+    if (source instanceof HTMLVideoElement) source.pause();
+    setPlaying(false);
+    setReady(false);
+    setError(message);
   }, []);
+
+  const draw = useCallback((seed = 0) => {
+    const source = sourceRef.current;
+    const renderer = rendererRef.current;
+    if (!source || !renderer) return false;
+    if (source instanceof HTMLVideoElement && source.readyState < HTMLMediaElement.HAVE_CURRENT_DATA) return false;
+    try {
+      renderer.draw(source, compareRef.current ? DEFAULT_ADJUSTMENTS : adjustmentsRef.current, seed);
+      return true;
+    } catch (cause) {
+      failPreview(cause instanceof DOMException && cause.name === 'SecurityError'
+        ? 'This media source does not allow editing. Try opening a copy from another source.'
+        : 'The editor could not render this media. Close the editor and try again.');
+      return false;
+    }
+  }, [failPreview]);
 
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     setReady(false);
+    setPlaying(false);
     setError('');
-    let cancelled = false;
-    let video: HTMLVideoElement | null = null;
-    let previewReady = false;
-    const renderer = new StudioRenderer(canvas, { preserveDrawingBuffer: true });
+    let renderer: StudioRenderer;
+    try {
+      renderer = new StudioRenderer(canvas, { preserveDrawingBuffer: true });
+    } catch (cause) {
+      failPreview(cause instanceof Error ? cause.message : 'The editor could not start WebGL.');
+      return;
+    }
     rendererRef.current = renderer;
+    const listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    canvas.addEventListener('webglcontextlost', () => {
+      listeners.abort();
+      failPreview('The editor lost its WebGL connection. Close the editor and try again.');
+    }, options);
+    let image: HTMLImageElement | null = null;
+    let video: HTMLVideoElement | null = null;
+    let frameRequest: number | undefined;
+    let previewReady = false;
 
     if (kind === 'image') {
-      const image = new Image();
+      const still = new Image();
+      image = still;
+      // A same-origin gallery path can redirect to the CDN. Request CORS
+      // before loading so the decoded image can be uploaded to WebGL.
+      image.crossOrigin = 'anonymous';
       image.decoding = 'async';
-      image.onload = () => {
-        if (cancelled) return;
-        const dimensions = fit(image.naturalWidth, image.naturalHeight, 1600, 1100);
+      image.addEventListener('load', () => {
+        const dimensions = fit(still.naturalWidth, still.naturalHeight, 1600, 1100);
         renderer.resize(dimensions.width, dimensions.height);
-        sourceRef.current = image;
-        draw(image);
-        setReady(true);
-      };
-      image.onerror = () => setError('This image could not be opened for editing.');
+        sourceRef.current = still;
+        if (draw()) setReady(true);
+      }, options);
+      image.addEventListener('error', () => failPreview('This image could not be opened for editing.'), options);
       image.src = sourceURL;
     } else {
       video = document.createElement('video');
@@ -148,43 +183,43 @@ export function MediaGradeEditor({ kind, src, title = 'Untitled media', onClose 
       video.src = sourceURL;
       sourceRef.current = video;
       video.addEventListener('loadedmetadata', () => {
-        if (cancelled || !video) return;
+        if (!video) return;
         const dimensions = fit(video.videoWidth, video.videoHeight, 1600, 1000);
         renderer.resize(dimensions.width, dimensions.height);
         setDuration(video.duration || 0);
-      });
+      }, options);
       video.addEventListener('loadeddata', () => {
-        if (cancelled || !video) return;
-        draw(video);
-        previewReady = true;
-        setReady(true);
-      });
-      video.addEventListener('timeupdate', () => {
-        if (!video) return;
-        setCurrentTime(video.currentTime);
-      });
-      video.addEventListener('play', () => setPlaying(true));
-      video.addEventListener('pause', () => { setPlaying(false); draw(video); });
-      video.addEventListener('ended', () => { setPlaying(false); draw(video); });
-      video.addEventListener('error', () => setError('This video could not be decoded in your browser.'));
-      const renderFrame = (_now: number, metadata: VideoFrameCallbackMetadata) => {
-        if (!video || cancelled) return;
-        draw(video, Math.round(metadata.mediaTime * 24));
-        if (!previewReady) {
+        if (draw()) {
           previewReady = true;
           setReady(true);
         }
-        frameRequestRef.current = video.requestVideoFrameCallback(renderFrame);
+      }, options);
+      video.addEventListener('timeupdate', () => {
+        if (!video) return;
+        setCurrentTime(video.currentTime);
+      }, options);
+      video.addEventListener('play', () => setPlaying(true), options);
+      video.addEventListener('pause', () => { setPlaying(false); draw(); }, options);
+      video.addEventListener('ended', () => { setPlaying(false); draw(); }, options);
+      video.addEventListener('error', () => failPreview('This video could not be decoded in your browser.'), options);
+      const renderFrame = (_now: number, metadata: VideoFrameCallbackMetadata) => {
+        if (!video || listeners.signal.aborted || !sourceRef.current) return;
+        if (draw(Math.round(metadata.mediaTime * 24)) && !previewReady) {
+          previewReady = true;
+          setReady(true);
+        }
+        if (sourceRef.current) frameRequest = video.requestVideoFrameCallback(renderFrame);
       };
-      frameRequestRef.current = video.requestVideoFrameCallback(renderFrame);
+      frameRequest = video.requestVideoFrameCallback(renderFrame);
       video.load();
     }
 
     return () => {
-      cancelled = true;
+      listeners.abort();
+      image?.removeAttribute('src');
       if (video) {
         video.pause();
-        if (frameRequestRef.current) video.cancelVideoFrameCallback(frameRequestRef.current);
+        if (frameRequest !== undefined) video.cancelVideoFrameCallback(frameRequest);
         video.removeAttribute('src');
         video.load();
       }
@@ -192,7 +227,7 @@ export function MediaGradeEditor({ kind, src, title = 'Untitled media', onClose 
       renderer.destroy();
       rendererRef.current = null;
     };
-  }, [draw, kind, sourceURL]);
+  }, [draw, failPreview, kind, sourceURL]);
 
   useEffect(() => { draw(); }, [adjustments, comparing, draw]);
 
@@ -330,7 +365,7 @@ export function MediaGradeEditor({ kind, src, title = 'Untitled media', onClose 
           {kind === 'video' && ready && (
             <div className="absolute left-4 right-4 bottom-4 sm:left-8 sm:right-8 flex items-center gap-3 rounded-xl bg-black/70 backdrop-blur-md border border-white/10 px-3 py-2">
               <button onClick={togglePlayback} disabled={exporting} className="w-8 h-8 grid place-items-center rounded-full bg-white text-black disabled:opacity-50">{playing ? <Pause size={15} /> : <Play size={15} className="ml-0.5" />}</button>
-              <input aria-label="Video position" type="range" min="0" max={duration || 1} step="0.01" value={currentTime} disabled={exporting} onChange={event => { const video = sourceRef.current as HTMLVideoElement | null; if (video) { video.currentTime = Number(event.target.value); setCurrentTime(video.currentTime); draw(video); } }} className="min-w-0 flex-1 accent-purple-400" />
+              <input aria-label="Video position" type="range" min="0" max={duration || 1} step="0.01" value={currentTime} disabled={exporting} onChange={event => { const video = sourceRef.current as HTMLVideoElement | null; if (video) { video.currentTime = Number(event.target.value); setCurrentTime(video.currentTime); draw(); } }} className="min-w-0 flex-1 accent-purple-400" />
               <output className="text-[11px] tabular-nums text-slate-300">{Math.floor(currentTime)}s / {Math.ceil(duration)}s</output>
             </div>
           )}

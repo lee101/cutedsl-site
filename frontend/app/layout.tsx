@@ -143,9 +143,9 @@ export default function RootLayout({children}: {children: React.ReactNode}) {
         <script dangerouslySetInnerHTML={{ __html: thConfig }} />
         <script async src="https://twohelixes.com/static/th.js" />
         <script
-          async
-          src="https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-8598649123553748"
-          crossOrigin="anonymous"
+          dangerouslySetInnerHTML={{
+            __html: `(function(){var loaded=false;function loadAds(){if(loaded)return;loaded=true;var s=document.createElement('script');s.async=true;s.crossOrigin='anonymous';s.src='https://pagead2.googlesyndication.com/pagead/js/adsbygoogle.js?client=ca-pub-8598649123553748';document.head.appendChild(s);}function sched(){if(typeof requestIdleCallback==='function'){requestIdleCallback(loadAds,{timeout:2500});}else{setTimeout(loadAds,1200);}}if(document.readyState==='complete'){sched();}else{window.addEventListener('load',sched,{once:true});}['pointerdown','keydown','scroll'].forEach(function(ev){window.addEventListener(ev,loadAds,{once:true,passive:true});});})();`,
+          }}
         />
         <script
           type="application/ld+json"

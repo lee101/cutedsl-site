@@ -213,6 +213,8 @@ export default function Home() {
   const [showAccount, setShowAccount] = useState(false);
   const [showApiKey, setShowApiKey] = useState(false);
   const [clientOrigin, setClientOrigin] = useState('');
+  const [heroVideoReady, setHeroVideoReady] = useState(false);
+  const heroVideoRef = useRef<HTMLVideoElement | null>(null);
   const embeddedCheckoutElementRef = useRef<HTMLDivElement | null>(null);
   const conversionCheckoutElementRef = useRef<HTMLDivElement | null>(null);
   const embeddedCheckoutRef = useRef<StripeEmbeddedCheckout | null>(null);
@@ -245,6 +247,12 @@ export default function Home() {
   useEffect(() => {
     setClientOrigin(window.location.origin);
   }, []);
+
+  useEffect(() => {
+    if (!heroVideoReady || !heroVideoRef.current) return;
+    heroVideoRef.current.load();
+    heroVideoRef.current.play().catch(() => {});
+  }, [heroVideoReady]);
 
   useEffect(() => {
     if (!creatorReference) {
@@ -1468,25 +1476,43 @@ export default function Home() {
                 <Image src={`${IMG_BASE}/hero.webp`} alt="AI-generated pink-haired character in a neon city" fill priority sizes="(min-width: 1280px) 38vw, 80vw" className="object-cover object-top" />
               </div>
             </div>
-            <div className="relative -mt-12 mr-auto w-[90%] overflow-hidden rounded-[26px] border-4 border-white bg-slate-950 shadow-[0_24px_80px_rgba(15,23,42,.22)] sm:-mt-20">
+            <div
+              className="relative -mt-12 mr-auto w-[90%] overflow-hidden rounded-[26px] border-4 border-white bg-slate-950 shadow-[0_24px_80px_rgba(15,23,42,.22)] sm:-mt-20"
+            >
               <div className="relative aspect-video overflow-hidden">
                 {/* Real LTX 2.3 image-to-video output, conditioned on the Z-Image still above. */}
                 <video
+                  ref={heroVideoRef}
                   className="h-full w-full object-cover"
                   poster={`${VIDEO_BASE}/hero-reel-poster.webp`}
-                  autoPlay
+                  controls={heroVideoReady}
+                  autoPlay={heroVideoReady}
                   muted
                   loop
                   playsInline
-                  preload="metadata"
+                  preload={heroVideoReady ? 'metadata' : 'none'}
                   aria-label="LTX 2.3 animation of the pink-haired character shown above"
                 >
-                  <source src={`${VIDEO_BASE}/hero-reel-av1.mp4`} type="video/mp4; codecs=av01.0.05M.08" />
-                  <source src={`${VIDEO_BASE}/hero-reel.mp4`} type="video/mp4" />
+                  {heroVideoReady && (
+                    <>
+                      <source src={`${VIDEO_BASE}/hero-reel-av1.mp4`} type="video/mp4; codecs=av01.0.05M.08" />
+                      <source src={`${VIDEO_BASE}/hero-reel.mp4`} type="video/mp4" />
+                    </>
+                  )}
                 </video>
-                <div className="pointer-events-none absolute inset-x-4 bottom-4 flex items-center justify-end">
-                  <span className="rounded-full bg-slate-950/70 px-2.5 py-1 text-[10px] font-extrabold uppercase tracking-widest text-white">AV1</span>
-                </div>
+                {!heroVideoReady && (
+                  <button
+                    type="button"
+                    aria-label="Play example video"
+                    className="absolute inset-0 flex items-center justify-center"
+                    style={{ width: '100%', height: '100%', background: 'rgba(2,6,23,.16)' }}
+                    onClick={() => setHeroVideoReady(true)}
+                  >
+                    <span style={{ background: '#0f172a', color: '#fff', fontSize: 14, fontWeight: 700, borderRadius: 32, padding: '12px 20px', border: '1px solid #fff' }}>
+                      <span aria-hidden="true">▶ </span>Play example
+                    </span>
+                  </button>
+                )}
               </div>
             </div>
             <div className="absolute right-2 top-1/2 hidden rounded-2xl border border-violet-200 bg-white p-3 shadow-xl sm:block">
