@@ -1,7 +1,41 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { scanTargets, shouldIgnoreBrowserMessage } from './scan_targets.mjs';
+import { scan, scanTargets, shouldIgnoreBrowserMessage } from './scan_targets.mjs';
+
+test('real scanner isolates route errors, reports failed origin assets and closes contexts', async () => {
+  let closed = 0;
+  const browser = {
+    async newContext() {
+      const events = {};
+      return {
+        async close() { closed++; },
+        async newPage() {
+          return {
+            on(name, fn) { events[name] = fn; },
+            async goto(url) {
+              if (url.includes('/broken?')) {
+                events.pageerror(new Error('could not hydrate'));
+                events.response({ url: () => 'https://cutedsl.cc/_next/static/page.js', status: () => 404 });
+              }
+              if (url.includes('/offline?')) throw new Error('offline');
+              return { status: () => 200 };
+            },
+            async waitForLoadState() {},
+            async waitForTimeout() {},
+            async title() { return 'Studio'; },
+            locator() { return { async innerText() { return 'Welcome'; } }; },
+          };
+        },
+      };
+    },
+  };
+  const routes = ['/broken', '/', '/offline'].map(path => ({ path }));
+  const results = await scanTargets(browser, { sites: [{ base: 'https://cutedsl.cc', routes }] }, scan);
+  assert.deepEqual(results.map(r => r.ok), [false, true, false]);
+  assert.deepEqual(results.map(r => r.errors.map(e => e.kind)), [['pageerror', 'http'], [], ['navigation']]);
+  assert.equal(closed, 3);
+});
 
 test('slow production routes run in bounded waves rather than exceeding 240s serially', async () => {
   const targets = JSON.parse(readFileSync(new URL('./frontend_targets.json', import.meta.url)));
